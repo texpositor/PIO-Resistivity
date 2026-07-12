@@ -1,0 +1,12 @@
+{
+	"folders": [
+		{
+			"path": "../../../../Arduino/Resistivity/RelayDemoBluetooth"
+		},
+		{
+			"name": "Resistivity",
+			"path": ".."
+		}
+	],
+	"settings": {}
+}
