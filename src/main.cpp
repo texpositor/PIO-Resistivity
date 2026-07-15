@@ -8,6 +8,7 @@
 #include <BluetoothSerial.h>  // Built-in ESP32 Bluetooth library
 #include <INA228.h>  // Rob Tillaart's INA228 library (install via Library Manager)
 #include <stdarg.h>  // For va_list, va_start, va_end
+#include <Adafruit_ADS1X15.h>
 
 #include "slope.h"
 
@@ -15,13 +16,15 @@
 BluetoothSerial SerialBT;
 const char* btDeviceName = "ESP32_Relay_Controller"; 
 
+// ===== ADS1115 (External ADC) =====
+Adafruit_ADS1115 ads; // Use ADS1115 for higher-resolution voltage readings
+
 // ===== PIN DEFINITIONS =====
 // I2C for INA228 (fixed)
 #define INA228_SDA 21
 #define INA228_SCL 22
 
-// Voltage measurement pin (analog input)
-#define VOLTAGE_PIN  32
+// ADS1115 connected via I2C; external ADC used instead of internal ADC pin
 
 // 8-Channel Relay Module
 #define RELAY_CH1  25
@@ -59,7 +62,7 @@ String bluetoothString = "";
 // Voltage stabilization detector
  // Init rolling least squares
 RollingLS rls; 
-float voltageTolerance = 0.001;
+float voltageTolerance = 0.01;
 
 // Current configuration values (for display)
 float currentTolerance = 0.01;
@@ -70,9 +73,9 @@ int loopCounter = 0;
 
 // Forward declarations for functions defined later in the file
 void btPrintf(const char* format, ...);
+void btPrintf(const char* format, ...);
 void btPrintfln(const char* format, ...);
-float readVoltage(int pin, float dividerRatio);
-String formatMeasurementJson(float voltage, float current_mA);
+float readVoltage();
 void showStabSettings();
 void processCommand(String cmd);
 void printHelp();
@@ -119,17 +122,25 @@ void setup() {
     SerialBT.println(msg);
   }
   
-  // ===== 2. Initialize Analog Input =====
-  analogReadResolution(12);          // 12-bit resolution (0-4095)
-  analogSetAttenuation(ADC_11db);    // Allows reading up to ~3.9V
-  
-  pinMode(VOLTAGE_PIN, INPUT);
+  // ===== 2. Initialize Analog Input (external ADS1115) =====
 
-  // Configure voltage stabilization detector  
+  // Configure voltage stabilization detector
   rls_init(&rls);
-  
-  // ===== 3. Initialize INA228 =====
+
+  // ===== 3. Initialize I2C devices =====
   Wire.begin(INA228_SDA, INA228_SCL);
+
+  // Initialize ADS1115 (external 16-bit ADC)
+  ads.setGain(GAIN_FOUR);
+  if (!ads.begin(0x48)) {
+    Serial.println("[ERROR] ADS1115 not found!");
+    SerialBT.println("[ERROR] ADS1115 not found - voltage readings disabled");
+  } else {
+    Serial.println("[OK] ADS1115 connected");
+    SerialBT.println("[OK] ADS1115 connected");
+  }
+
+  // ===== 4. Initialize INA228 =====
   if (!ina228.begin()) {
     Serial.println("[ERROR] INA228 not found!");
     SerialBT.println("[ERROR] INA228 not found - current readings disabled");
@@ -157,15 +168,15 @@ void loop() {
   }
   
   // ===== Read Analog Voltage =====
-  float voltage = readVoltage(VOLTAGE_PIN, 1.0);  // Ratio 2:1 divider (0-6.6V input)
+  float voltage = readVoltage(); 
   
   // Check if voltage has stabilized (every ~1 second, but check every reading)
   rls_push(&rls, voltage);
   if (loopCounter % 10 == 0) {
-    float slope;
+    double slope;
     if (rls_slope(&rls, &slope) ) {
-      btPrintfln("%.3fV \t %.5f \t %.3f mA", voltage, slope, current_mA);
-      if(voltageTolerance > abs(slope)) {
+      btPrintfln("Slope %.5f; %.3fV; %.3f mA", voltage, slope, current_mA);
+      if(voltageTolerance < abs(slope)) {
         btPrintfln("VOLTAGE STABILIZED at %.3f V, current = %.3f mA", voltage, current_mA);
       /////////////////////////////////////////////////////////////////////////////
         // Take your precise measurement here
@@ -213,11 +224,13 @@ void loop() {
   delay(100);  // Small delay (10Hz sampling rate)
 }
 
-// Helper function to read voltage with divider compensation
-float readVoltage(int pin, float dividerRatio) {
-  int adcValue = analogRead(pin);
-  float voltageAtPin = (adcValue / 4095.0) * 3.3;
-  return voltageAtPin * dividerRatio;  // Scale by voltage divider ratio
+// Helper function to read voltage with divider compensation using ADS1115
+float readVoltage() {
+  // Read the voltage on channel A0 (single-ended, relative to GND)
+  // The ads.computeVolts() method converts the raw ADC reading to voltage
+  int16_t adcValue = ads.readADC_SingleEnded(0);
+  float voltage = ads.computeVolts(adcValue);
+  return voltage ;
 }
 
 String formatMeasurementJson(float voltage, float current_mA) {
@@ -273,7 +286,7 @@ void processCommand(String cmd) {
 
   // JSON - output voltage and current as JSON
   else if (cmd == "JSON") {
-    float voltage = readVoltage(VOLTAGE_PIN, 1.0);
+    float voltage = readVoltage();
     float current_mA = 0.0;
     if (ina228Ready) {
       current_mA = (ina228.getCurrent() / 2.0) * 1000.0;

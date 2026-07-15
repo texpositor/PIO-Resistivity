@@ -9,16 +9,18 @@
 #define N 10
 
 typedef struct {
-    float buf[N];
+    double buf[N];
     int head;
     int count;
-    float sum_y;
-    float sum_iy;
+    double sum_y;
+    double sum_y2;
+    double sum_xy;
 } RollingLS; 
 
 void rls_init(RollingLS *r);
-void rls_push(RollingLS *r, float y);
-bool rls_slope(RollingLS *r, float *slope_out);
-bool ave_slope(RollingLS *r, float *ave);
+void rls_push(RollingLS *r, double y_new);
+bool rls_slope(RollingLS *r, double *slope_out);
+float rls_mean(RollingLS *r);
+bool rls_variance(RollingLS *r, double *var_out);
 
 #endif

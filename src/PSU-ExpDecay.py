@@ -74,5 +74,5 @@ for step in range(NUM_STEPS + 1):
         time.sleep(TOTAL_TIME / NUM_STEPS)
 
 print("Exponential decay sequence finished.")
-psu.write(f'OUTP CH{CHANNEL},OFF')
+# psu.write(f'OUTP CH{CHANNEL},OFF')
 psu.close()
