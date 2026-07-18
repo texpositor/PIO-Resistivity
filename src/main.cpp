@@ -1,32 +1,27 @@
 /*
  * ESP32 Multi-Relay + INA228 + Voltage Measurement
- * Arduino IDE Compatible
- * WITH BLUETOOTH SERIAL SUPPORT
+ * Resistivity measurement: cycle CH1-CH8 with forward/reverse readings
  */
 
 #include <Wire.h>
-#include <BluetoothSerial.h>  // Built-in ESP32 Bluetooth library
-#include <INA228.h>  // Rob Tillaart's INA228 library (install via Library Manager)
-#include <stdarg.h>  // For va_list, va_start, va_end
+#include <BluetoothSerial.h>
+#include <INA228.h>
+#include <stdarg.h>
 #include <Adafruit_ADS1X15.h>
 
 #include "slope.h"
 
 // ===== BLUETOOTH SETUP =====
 BluetoothSerial SerialBT;
-const char* btDeviceName = "ESP32_Relay_Controller"; 
+const char* btDeviceName = "ESP32_Relay_Controller";
 
 // ===== ADS1115 (External ADC) =====
-Adafruit_ADS1115 ads; // Use ADS1115 for higher-resolution voltage readings
+Adafruit_ADS1115 ads;
 
 // ===== PIN DEFINITIONS =====
-// I2C for INA228 (fixed)
 #define INA228_SDA 21
 #define INA228_SCL 22
 
-// ADS1115 connected via I2C; external ADC used instead of internal ADC pin
-
-// 8-Channel Relay Module
 #define RELAY_CH1  25
 #define RELAY_CH2  26
 #define RELAY_CH3  27
@@ -36,201 +31,239 @@ Adafruit_ADS1115 ads; // Use ADS1115 for higher-resolution voltage readings
 #define RELAY_CH7  15
 #define RELAY_CH8  2
 
-// Two Extra Relays
 #define RELAY_PWR    4
 #define RELAY_CNG    5
 
-// Create array for easy looping (8 + 2 = 10 relays)
-int relayPins[] = {RELAY_CH1, RELAY_CH2, RELAY_CH3, RELAY_CH4, 
+int relayPins[] = {RELAY_CH1, RELAY_CH2, RELAY_CH3, RELAY_CH4,
                    RELAY_CH5, RELAY_CH6, RELAY_CH7, RELAY_CH8,
                    RELAY_PWR, RELAY_CNG};
 const int NUM_RELAYS = 10;
+const int NUM_CHANNEL_RELAYS = 8;
+const int RELAY_IDX_PWR = 8;
+const int RELAY_IDX_CNG = 9;
 
-// Relay names for display
 const char* relayNames[] = {"CH1", "CH2", "CH3", "CH4", "CH5", "CH6", "CH7", "CH8", "PWR", "CNG"};
 
-// INA228 configuration (200mA range)
 const float MAX_CURRENT_A = 0.2;
 const float SHUNT_RESISTOR_OHMS = 1.0;
 
 INA228 ina228(0x40);
 bool ina228Ready = false;
 
-// Variables for Bluetooth command handling
 String bluetoothString = "";
 
-// Voltage stabilization detector
- // Init rolling least squares
-RollingLS rls; 
-float voltageTolerance = 0.01;
+RollingLS rls;
+float voltageTolerance = 0.002;
 
-// Current configuration values (for display)
 float currentTolerance = 0.01;
 float currentMaxRate = 0.05;
 int currentRequiredSamples = 10;
 
-int loopCounter = 0;
+static const int SAMPLE_OFFSETS_MS[] = {53, 59, 61, 67, 71, 73, 79, 83, 89, 97};
+static const int NUM_SAMPLE_OFFSETS = 10;
 
-// Forward declarations for functions defined later in the file
-void btPrintf(const char* format, ...);
-void btPrintf(const char* format, ...);
-void btPrintfln(const char* format, ...);
 float readVoltage();
+bool detectVoltageStabilization(float tolerance, float voltage);
 void showStabSettings();
 void processCommand(String cmd);
 void printHelp();
 void showStatus();
+void logOutput(const char* format, ...);
+void pollCommands();
+void relayOn(int index);
+void relayOff(int index);
+void allChannelsOff();
+void allRelaysOff();
+float readFn(int channelNum, bool reversed);
+void measureChannel(int channelNum);
 
-// Helper function for formatted Bluetooth output
-void btPrintf(const char* format, ...) {
-  char buffer[256];
+void logOutput(const char* format, ...) {
+  char buffer[512];
   va_list args;
   va_start(args, format);
   vsnprintf(buffer, sizeof(buffer), format, args);
   va_end(args);
+  Serial.print(buffer);
   SerialBT.print(buffer);
 }
 
-void btPrintfln(const char* format, ...) {
-  char buffer[256];
-  va_list args;
-  va_start(args, format);
-  vsnprintf(buffer, sizeof(buffer), format, args);
-  va_end(args);
-  SerialBT.println(buffer);
+void relayOn(int index) {
+  digitalWrite(relayPins[index], LOW);
+}
+
+void relayOff(int index) {
+  digitalWrite(relayPins[index], HIGH);
+}
+
+void allChannelsOff() {
+  for (int i = 0; i < NUM_CHANNEL_RELAYS; i++) {
+    relayOff(i);
+  }
+}
+
+void allRelaysOff() {
+  for (int i = 0; i < NUM_RELAYS; i++) {
+    relayOff(i);
+  }
+}
+
+bool detectVoltageStabilization(float tolerance, float voltage) {
+  rls_push(&rls, voltage);
+
+  if (rls.count >= N) {
+    double slope = 0.0;
+    if (rls_slope(&rls, &slope)) {
+      logOutput("voltage=%.4f slope=%.6f\n", voltage, slope);
+      return fabs(slope) < tolerance;
+    }
+  }
+
+  return false;
+}
+
+float readVoltage() {
+  int16_t adcValue = ads.readADC_SingleEnded(0);
+  return ads.computeVolts(adcValue);
+}
+
+void pollCommands() {
+  while (SerialBT.available()) {
+    char incomingChar = SerialBT.read();
+    if (incomingChar != '\n' && incomingChar != '\r') {
+      bluetoothString += incomingChar;
+    } else if (bluetoothString.length() > 0) {
+      processCommand(bluetoothString);
+      bluetoothString = "";
+    }
+  }
+
+  while (Serial.available()) {
+    char incomingChar = Serial.read();
+    if (incomingChar != '\n' && incomingChar != '\r') {
+      bluetoothString += incomingChar;
+    } else if (bluetoothString.length() > 0) {
+      processCommand(bluetoothString);
+      bluetoothString = "";
+    }
+  }
+}
+
+float readFn(int channelNum, bool reversed) {
+  const char* polarity = reversed ? "REVERSED" : "FORWARD";
+
+  rls_init(&rls);
+
+  logOutput("\n--- %s reading CH%d ---\n", polarity, channelNum);
+
+  while (true) {
+    float voltage = readVoltage();
+    logOutput("%s CH%d: %.4f V (waiting for stabilization)\n", polarity, channelNum, voltage);
+
+    if (detectVoltageStabilization(voltageTolerance, voltage)) {
+      break;
+    }
+
+    for (int i = 0; i < 10; i++) {
+      delay(100);
+      pollCommands();
+    }
+  }
+
+  float stabilizedVoltage = readVoltage();
+  logOutput("%s CH%d stabilized at %.4f V\n", polarity, channelNum, stabilizedVoltage);
+
+  float sum = 0.0f;
+  unsigned long t0 = micros();
+
+  for (int i = 0; i < NUM_SAMPLE_OFFSETS; i++) {
+    unsigned long targetUs = t0 + (unsigned long)SAMPLE_OFFSETS_MS[i] * 1000UL;
+    while (micros() < targetUs) {
+      // busy-wait for precise sample timing
+    }
+    sum += readVoltage();
+  }
+
+  float average = sum / NUM_SAMPLE_OFFSETS;
+  logOutput("%s CH%d average (53-97 ms): %.4f V\n", polarity, channelNum, average);
+
+  return average;
+}
+
+void measureChannel(int channelNum) {
+  int chIndex = channelNum - 1;
+
+  logOutput("\n=== Measuring CH%d ===\n", channelNum);
+
+  allChannelsOff();
+  relayOn(chIndex);
+  relayOn(RELAY_IDX_PWR);
+
+  readFn(channelNum, false);
+
+  relayOff(RELAY_IDX_PWR);
+  relayOn(RELAY_IDX_CNG);
+  relayOn(RELAY_IDX_PWR);
+
+  readFn(channelNum, true);
+
+  relayOff(RELAY_IDX_PWR);
+  relayOff(RELAY_IDX_CNG);
+  relayOff(chIndex);
 }
 
 void setup() {
-  // Initialize Serial for USB debugging
   Serial.begin(115200);
   delay(1000);
-  Serial.println("\nESP32 Starting...");
-  
-  // ===== Initialize Bluetooth =====
+  logOutput("\nESP32 Starting...\n");
+
   SerialBT.begin(btDeviceName);
-  Serial.printf("Bluetooth device named '%s' is ready to pair!\n", btDeviceName);
-  SerialBT.println("ESP32 Relay Controller Connected!");
-  SerialBT.println("Type 'help' for available commands");
-  
-  // ===== 1. Initialize Relay Pins =====
+  logOutput("Bluetooth device named '%s' is ready to pair!\n", btDeviceName);
+  logOutput("ESP32 Relay Controller Connected!\n");
+  logOutput("Type 'help' for available commands\n");
+
   for (int i = 0; i < NUM_RELAYS; i++) {
     pinMode(relayPins[i], OUTPUT);
-    digitalWrite(relayPins[i], HIGH);  // Start with relays OFF (HIGH = OFF for active-low relays)
-    
-    String msg = "Relay " + String(relayNames[i]) + " on pin " + String(relayPins[i]) + " initialized";
-    Serial.println(msg);
-    SerialBT.println(msg);
+    digitalWrite(relayPins[i], HIGH);
+    logOutput("Relay %s on pin %d initialized\n", relayNames[i], relayPins[i]);
   }
-  
-  // ===== 2. Initialize Analog Input (external ADS1115) =====
 
-  // Configure voltage stabilization detector
   rls_init(&rls);
 
-  // ===== 3. Initialize I2C devices =====
   Wire.begin(INA228_SDA, INA228_SCL);
 
-  // Initialize ADS1115 (external 16-bit ADC)
   ads.setGain(GAIN_FOUR);
   if (!ads.begin(0x48)) {
-    Serial.println("[ERROR] ADS1115 not found!");
-    SerialBT.println("[ERROR] ADS1115 not found - voltage readings disabled");
+    logOutput("[ERROR] ADS1115 not found - voltage readings disabled\n");
   } else {
-    Serial.println("[OK] ADS1115 connected");
-    SerialBT.println("[OK] ADS1115 connected");
+    logOutput("[OK] ADS1115 connected\n");
   }
 
-  // ===== 4. Initialize INA228 =====
   if (!ina228.begin()) {
-    Serial.println("[ERROR] INA228 not found!");
-    SerialBT.println("[ERROR] INA228 not found - current readings disabled");
+    logOutput("[ERROR] INA228 not found - current readings disabled\n");
   } else {
     ina228.setMaxCurrentShunt(MAX_CURRENT_A, SHUNT_RESISTOR_OHMS);
     ina228.setADCRange(false);
     ina228.setAverage(INA228_16_SAMPLES);
     ina228Ready = true;
-    Serial.println("[OK] INA228 connected");
-    SerialBT.println("[OK] INA228 connected");
-    btPrintfln("Max current: %.0f mA, shunt: %.1f ohms", MAX_CURRENT_A * 1000, SHUNT_RESISTOR_OHMS);
+    logOutput("[OK] INA228 connected\n");
+    logOutput("Max current: %.0f mA, shunt: %.1f ohms\n", MAX_CURRENT_A * 1000, SHUNT_RESISTOR_OHMS);
   }
-  
-  Serial.println("\n=== System Ready ===");
-  SerialBT.println("\n=== System Ready ===");
-  printHelp();  // Send help menu on startup
-  showStabSettings();  // Show current stabilization settings
+
+  logOutput("\n=== System Ready ===\n");
+  printHelp();
+  showStabSettings();
 }
 
 void loop() {
-  // ===== Read INA228 Current =====
-  float current_mA = 0.0;
-  if (ina228Ready) {
-    current_mA = (ina228.getCurrent() / 2.0) * 1000.0;  // library reads 2x high
-  }
-  
-  // ===== Read Analog Voltage =====
-  float voltage = readVoltage(); 
-  
-  // Check if voltage has stabilized (every ~1 second, but check every reading)
-  rls_push(&rls, voltage);
-  if (loopCounter % 10 == 0) {
-    double slope;
-    if (rls_slope(&rls, &slope) ) {
-      btPrintfln("Slope %.5f; %.3fV; %.3f mA", voltage, slope, current_mA);
-      if(voltageTolerance < abs(slope)) {
-        btPrintfln("VOLTAGE STABILIZED at %.3f V, current = %.3f mA", voltage, current_mA);
-      /////////////////////////////////////////////////////////////////////////////
-        // Take your precise measurement here
-        // Perform relay actions, log data, etc.
-      }
-    } 
-  }
-  // ===== Handle Bluetooth Commands =====
-  if (SerialBT.available()) {
-    char incomingChar = SerialBT.read();
-    if (incomingChar != '\n' && incomingChar != '\r') {
-      bluetoothString += incomingChar;
-    } else {
-      if (bluetoothString.length() > 0) {
-        processCommand(bluetoothString);
-        bluetoothString = "";
-      }
-    }
-  }
-  
-  // Also handle serial monitor commands (for USB debugging)
-  if (Serial.available()) {
-    char incomingChar = Serial.read();
-    if (incomingChar != '\n' && incomingChar != '\r') {
-      bluetoothString += incomingChar;
-    } else {
-      if (bluetoothString.length() > 0) {
-        processCommand(bluetoothString);
-        bluetoothString = "";
-      }
-    }
-  }
-  
-  // ===== Automatic Data Output (every 5 seconds) =====
-  if (loopCounter >= 50) {
-    if (ina228Ready) {
-      btPrintfln("DATA: Voltage = %.3f V, Current = %.3f mA", voltage, current_mA);
-    } else {
-      btPrintfln("DATA: Voltage = %.3f V", voltage);
-    }
-    loopCounter = 0;
-  }
-  
-  loopCounter++;
-  delay(100);  // Small delay (10Hz sampling rate)
-}
+  logOutput("\n=== Starting measurement cycle (CH1-CH8) ===\n");
 
-// Helper function to read voltage with divider compensation using ADS1115
-float readVoltage() {
-  // Read the voltage on channel A0 (single-ended, relative to GND)
-  // The ads.computeVolts() method converts the raw ADC reading to voltage
-  int16_t adcValue = ads.readADC_SingleEnded(0);
-  float voltage = ads.computeVolts(adcValue);
-  return voltage ;
+  for (int rn = 1; rn <= NUM_CHANNEL_RELAYS; rn++) {
+    measureChannel(rn);
+    pollCommands();
+  }
+
+  logOutput("\n=== Cycle complete, restarting ===\n");
+  delay(1000);
 }
 
 String formatMeasurementJson(float voltage, float current_mA) {
@@ -241,98 +274,78 @@ String formatMeasurementJson(float voltage, float current_mA) {
   return String(buffer);
 }
 
-// Show current stabilization settings
 void showStabSettings() {
-  btPrintfln("\n=== Stabilization Settings ===");
-  btPrintfln("Tolerance: %.4f V (%.1f mV)", currentTolerance, currentTolerance * 1000);
-  btPrintfln("Max Rate of Change: %.3f V/s (%.1f mV/s)", currentMaxRate, currentMaxRate * 1000);
-  btPrintfln("Required Stable Samples: %d", currentRequiredSamples);
-  btPrintfln("Window Size: 10 (fixed)");
-  btPrintfln("Method: COMBINED");
-  btPrintfln("==============================");
+  logOutput("\n=== Stabilization Settings ===\n");
+  logOutput("Voltage Tolerance: %.4f V (%.1f mV)\n", voltageTolerance, voltageTolerance * 1000);
+  logOutput("Max Rate of Change: %.3f V/s (%.1f mV/s)\n", currentMaxRate, currentMaxRate * 1000);
+  logOutput("Required Stable Samples: %d\n", currentRequiredSamples);
+  logOutput("Window Size: 10 (fixed)\n");
+  logOutput("Method: rolling least-squares slope\n");
+  logOutput("Sample offsets (ms): 53,59,61,67,71,73,79,83,89,97\n");
+  logOutput("==============================\n");
 }
 
-// Process incoming commands
 void processCommand(String cmd) {
   cmd.trim();
   cmd.toUpperCase();
-  
-  Serial.println("Command received: " + cmd);
-  btPrintfln("Command: %s", cmd.c_str());
-  
-  // HELP command
+
+  logOutput("Command received: %s\n", cmd.c_str());
+
   if (cmd == "HELP") {
     printHelp();
-  }
-  
-  // STATUS command - show all relay states
-  else if (cmd == "STATUS") {
+  } else if (cmd == "STATUS") {
     showStatus();
-  }
-  
-  // ALL OFF - turn off all relays
-  else if (cmd == "ALLOFF") {
-    for (int i = 0; i < NUM_RELAYS; i++) {
-      digitalWrite(relayPins[i], HIGH);  // HIGH = OFF for active-low
-    }
-    SerialBT.println("All relays turned OFF");
+  } else if (cmd == "ALLOFF") {
+    allRelaysOff();
+    logOutput("All relays turned OFF\n");
     showStatus();
-  }
-  
-  // SHOWSET - show current stabilization settings
-  else if (cmd == "SHOWSET") {
+  } else if (cmd == "SHOWSET") {
     showStabSettings();
-  }
-
-  // JSON - output voltage and current as JSON
-  else if (cmd == "JSON") {
+  } else if (cmd == "JSON") {
     float voltage = readVoltage();
     float current_mA = 0.0;
     if (ina228Ready) {
       current_mA = (ina228.getCurrent() / 2.0) * 1000.0;
     }
-    SerialBT.println(formatMeasurementJson(voltage, current_mA));
-  }
-  
-  // SETTOL - set voltage tolerance (e.g., SETTOL 0.005)
-  else if (cmd.startsWith("SETTOL")) {
-    float newTol = cmd.substring(6).toFloat();
-      voltageTolerance = newTol;
-      btPrintfln("Tolerance set to %.4f V (%.1f mV)", voltageTolerance);
-  }
-  
-  
-  // Single relay control: ON1, OFF1, ON2, OFF2, etc.
-  else if (cmd.startsWith("ON")) {
+    logOutput("%s\n", formatMeasurementJson(voltage, current_mA).c_str());
+  } else if (cmd.startsWith("SETTOL")) {
+    String value = cmd.substring(6);
+    value.trim();
+    if (value.length() > 0) {
+      float newTol = value.toFloat();
+      if (newTol > 0.0) {
+        voltageTolerance = newTol;
+        logOutput("Voltage tolerance set to %.4f V (%.1f mV)\n", voltageTolerance, voltageTolerance * 1000);
+      } else {
+        logOutput("Invalid tolerance. Use a positive value in volts.\n");
+      }
+    } else {
+      logOutput("Current voltage tolerance: %.4f V\n", voltageTolerance);
+    }
+  } else if (cmd.startsWith("ON")) {
     int relayNum = cmd.substring(2).toInt();
     if (relayNum >= 1 && relayNum <= NUM_RELAYS) {
-      digitalWrite(relayPins[relayNum - 1], LOW);
-      btPrintfln("Relay %s (pin %d) turned ON", relayNames[relayNum - 1], relayPins[relayNum - 1]);
+      relayOn(relayNum - 1);
+      logOutput("Relay %s (pin %d) turned ON\n", relayNames[relayNum - 1], relayPins[relayNum - 1]);
       showStatus();
     } else {
-      btPrintfln("Invalid relay number! Use 1-%d", NUM_RELAYS);
+      logOutput("Invalid relay number! Use 1-%d\n", NUM_RELAYS);
     }
-  }
-  
-  else if (cmd.startsWith("OFF")) {
+  } else if (cmd.startsWith("OFF")) {
     int relayNum = cmd.substring(3).toInt();
     if (relayNum >= 1 && relayNum <= NUM_RELAYS) {
-      digitalWrite(relayPins[relayNum - 1], HIGH);
-      btPrintfln("Relay %s (pin %d) turned OFF", relayNames[relayNum - 1], relayPins[relayNum - 1]);
+      relayOff(relayNum - 1);
+      logOutput("Relay %s (pin %d) turned OFF\n", relayNames[relayNum - 1], relayPins[relayNum - 1]);
       showStatus();
     } else {
-      btPrintfln("Invalid relay number! Use 1-%d", NUM_RELAYS);
+      logOutput("Invalid relay number! Use 1-%d\n", NUM_RELAYS);
     }
-  }
-  
-  // Unknown command
-  else {
-    btPrintfln("Unknown command: %s", cmd.c_str());
-    btPrintfln("Type 'help' for available commands");
+  } else {
+    logOutput("Unknown command: %s\n", cmd.c_str());
+    logOutput("Type 'help' for available commands\n");
   }
 }
 
-// Print help menu to Bluetooth and Serial
 void printHelp() {
   String helpMsg = "\n=== Available Commands ===\n";
   helpMsg += "help       - Show this menu\n";
@@ -342,17 +355,15 @@ void printHelp() {
   helpMsg += "offX       - Turn relay X OFF (e.g., off1, off2, off10)\n";
   helpMsg += "\n--- Stabilization Commands ---\n";
   helpMsg += "showset    - Show current stabilization settings\n";
-  helpMsg += "settol X   - Set voltage tolerance (V) e.g., settol 0.01\n";
+  helpMsg += "settol X   - Set voltage tolerance (V, default 0.002) e.g., settol 0.01\n";
   helpMsg += "json       - Output voltage and current as JSON\n";
   helpMsg += "\nRelay numbers:\n";
   helpMsg += "1-8: CH1-CH8 | 9: PWR | 10: CNG\n";
   helpMsg += "===========================\n";
-  
-  Serial.println(helpMsg);
-  SerialBT.println(helpMsg);
+
+  logOutput("%s", helpMsg.c_str());
 }
 
-// Show current status of all relays
 void showStatus() {
   String statusMsg = "\n=== Relay Status ===\n";
   for (int i = 0; i < NUM_RELAYS; i++) {
@@ -362,7 +373,6 @@ void showStatus() {
     statusMsg += " (pin " + String(relayPins[i]) + ")\n";
   }
   statusMsg += "===================\n";
-  
-  Serial.println(statusMsg);
-  SerialBT.println(statusMsg);
+
+  logOutput("%s", statusMsg.c_str());
 }

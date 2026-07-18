@@ -3,7 +3,7 @@ import time
 import math
 
 # --- Configuration ---
-V_START = 0.2  # 200 mV
+V_START = 0.3  # 200 mV
 V_END = 0.1    # 100 mV
 TOTAL_TIME = 120  # 2 minutes in seconds
 NUM_STEPS = 120  # Update every second. Adjust for smoother curve vs. less communication overhead.
