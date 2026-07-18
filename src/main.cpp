@@ -50,7 +50,17 @@ const float SHUNT_RESISTOR_OHMS = 1.0;
 INA228 ina228(0x40);
 bool ina228Ready = false;
 
-String bluetoothString = "";
+String commandBuffer = "";
+bool runRequested = false;
+bool cycleRunning = false;
+
+String lastMeasurementDirection = "NONE";
+bool lastMeasurementStabilized = false;
+int lastMeasurementChannel = 0;
+float lastInstantVoltage = 0.0f;
+float lastInstantCurrent_mA = 0.0f;
+float lastAverageVoltage = 0.0f;
+bool lastAverageValid = false;
 
 RollingLS rls;
 float voltageTolerance = 0.002;
@@ -63,6 +73,7 @@ static const int SAMPLE_OFFSETS_MS[] = {53, 59, 61, 67, 71, 73, 79, 83, 89, 97};
 static const int NUM_SAMPLE_OFFSETS = 10;
 
 float readVoltage();
+float readCurrent_mA();
 bool detectVoltageStabilization(float tolerance, float voltage);
 void showStabSettings();
 void processCommand(String cmd);
@@ -126,24 +137,31 @@ float readVoltage() {
   return ads.computeVolts(adcValue);
 }
 
+float readCurrent_mA() {
+  if (!ina228Ready) {
+    return 0.0f;
+  }
+  return (ina228.getCurrent() / 2.0f) * 1000.0f;
+}
+
 void pollCommands() {
   while (SerialBT.available()) {
     char incomingChar = SerialBT.read();
     if (incomingChar != '\n' && incomingChar != '\r') {
-      bluetoothString += incomingChar;
-    } else if (bluetoothString.length() > 0) {
-      processCommand(bluetoothString);
-      bluetoothString = "";
+      commandBuffer += incomingChar;
+    } else if (commandBuffer.length() > 0) {
+      processCommand(commandBuffer);
+      commandBuffer = "";
     }
   }
 
   while (Serial.available()) {
     char incomingChar = Serial.read();
     if (incomingChar != '\n' && incomingChar != '\r') {
-      bluetoothString += incomingChar;
-    } else if (bluetoothString.length() > 0) {
-      processCommand(bluetoothString);
-      bluetoothString = "";
+      commandBuffer += incomingChar;
+    } else if (commandBuffer.length() > 0) {
+      processCommand(commandBuffer);
+      commandBuffer = "";
     }
   }
 }
@@ -152,14 +170,25 @@ float readFn(int channelNum, bool reversed) {
   const char* polarity = reversed ? "REVERSED" : "FORWARD";
 
   rls_init(&rls);
+  lastMeasurementChannel = channelNum;
+  lastMeasurementDirection = polarity;
+  lastMeasurementStabilized = false;
+  lastAverageValid = false;
 
   logOutput("\n--- %s reading CH%d ---\n", polarity, channelNum);
 
   while (true) {
     float voltage = readVoltage();
-    logOutput("%s CH%d: %.4f V (waiting for stabilization)\n", polarity, channelNum, voltage);
+    float current_mA = readCurrent_mA();
+    lastMeasurementDirection = polarity;
+    lastInstantVoltage = voltage;
+    lastInstantCurrent_mA = current_mA;
+    lastMeasurementStabilized = detectVoltageStabilization(voltageTolerance, voltage);
 
-    if (detectVoltageStabilization(voltageTolerance, voltage)) {
+    logOutput("%s CH%d: %.4f V, %.3f mA (waiting for stabilization)\n",
+              polarity, channelNum, voltage, current_mA);
+
+    if (lastMeasurementStabilized) {
       break;
     }
 
@@ -170,9 +199,12 @@ float readFn(int channelNum, bool reversed) {
   }
 
   float stabilizedVoltage = readVoltage();
-  logOutput("%s CH%d stabilized at %.4f V\n", polarity, channelNum, stabilizedVoltage);
+  float stabilizedCurrent_mA = readCurrent_mA();
+  logOutput("%s CH%d stabilized at %.4f V, %.3f mA\n",
+            polarity, channelNum, stabilizedVoltage, stabilizedCurrent_mA);
 
-  float sum = 0.0f;
+  float sumVoltage = 0.0f;
+  float sumCurrent_mA = 0.0f;
   unsigned long t0 = micros();
 
   for (int i = 0; i < NUM_SAMPLE_OFFSETS; i++) {
@@ -180,13 +212,19 @@ float readFn(int channelNum, bool reversed) {
     while (micros() < targetUs) {
       // busy-wait for precise sample timing
     }
-    sum += readVoltage();
+    sumVoltage += readVoltage();
+    sumCurrent_mA += readCurrent_mA();
   }
 
-  float average = sum / NUM_SAMPLE_OFFSETS;
-  logOutput("%s CH%d average (53-97 ms): %.4f V\n", polarity, channelNum, average);
+  float averageVoltage = sumVoltage / NUM_SAMPLE_OFFSETS;
+  float averageCurrent_mA = sumCurrent_mA / NUM_SAMPLE_OFFSETS;
+  lastAverageVoltage = averageVoltage;
+  lastAverageValid = true;
 
-  return average;
+  logOutput("%s CH%d average (53-97 ms): %.4f V, %.3f mA\n",
+            polarity, channelNum, averageVoltage, averageCurrent_mA);
+
+  return averageVoltage;
 }
 
 void measureChannel(int channelNum) {
@@ -255,6 +293,15 @@ void setup() {
 }
 
 void loop() {
+  pollCommands();
+
+  if (!runRequested) {
+    delay(100);
+    return;
+  }
+
+  cycleRunning = true;
+  runRequested = false;
   logOutput("\n=== Starting measurement cycle (CH1-CH8) ===\n");
 
   for (int rn = 1; rn <= NUM_CHANNEL_RELAYS; rn++) {
@@ -262,15 +309,33 @@ void loop() {
     pollCommands();
   }
 
-  logOutput("\n=== Cycle complete, restarting ===\n");
-  delay(1000);
+  logOutput("\n=== Cycle complete, waiting for RUN ===\n");
+  cycleRunning = false;
+  delay(100);
 }
 
-String formatMeasurementJson(float voltage, float current_mA) {
-  char buffer[128];
-  snprintf(buffer, sizeof(buffer),
-           "{\"voltage\":%.3f,\"current_ma\":%.3f}",
-           voltage, current_mA);
+String formatMeasurementJson() {
+  char buffer[192];
+
+  if (lastAverageValid) {
+    snprintf(buffer, sizeof(buffer),
+             "{\"channel\":%d,\"voltage\":%.4f,\"current_ma\":%.4f,\"direction\":\"%s\",\"stabilized\":%s,\"average_voltage\":%.4f}\n",
+             lastMeasurementChannel,
+             lastInstantVoltage,
+             lastInstantCurrent_mA,
+             lastMeasurementDirection.c_str(),
+             lastMeasurementStabilized ? "true" : "false",
+             lastAverageVoltage);
+  } else {
+    snprintf(buffer, sizeof(buffer),
+             "{\"channel\":%d,\"voltage\":%.4f,\"current_ma\":%.4f,\"direction\":\"%s\",\"stabilized\":%s,\"average_voltage\":0.0}\n",
+             lastMeasurementChannel,
+             lastInstantVoltage,
+             lastInstantCurrent_mA,
+             lastMeasurementDirection.c_str(),
+             lastMeasurementStabilized ? "true" : "false");
+  }
+
   return String(buffer);
 }
 
@@ -289,7 +354,9 @@ void processCommand(String cmd) {
   cmd.trim();
   cmd.toUpperCase();
 
-  logOutput("Command received: %s\n", cmd.c_str());
+  if (cmd != "JSON") {
+    logOutput("Command received: %s\n", cmd.c_str());
+  }
 
   if (cmd == "HELP") {
     printHelp();
@@ -302,12 +369,14 @@ void processCommand(String cmd) {
   } else if (cmd == "SHOWSET") {
     showStabSettings();
   } else if (cmd == "JSON") {
-    float voltage = readVoltage();
-    float current_mA = 0.0;
-    if (ina228Ready) {
-      current_mA = (ina228.getCurrent() / 2.0) * 1000.0;
+    logOutput("%s\n", formatMeasurementJson().c_str());
+  } else if (cmd == "RUN") {
+    if (cycleRunning) {
+      logOutput("A cycle is already running. Wait for completion.\n");
+    } else {
+      runRequested = true;
+      logOutput("Run command accepted. Starting cycle shortly...\n");
     }
-    logOutput("%s\n", formatMeasurementJson(voltage, current_mA).c_str());
   } else if (cmd.startsWith("SETTOL")) {
     String value = cmd.substring(6);
     value.trim();
@@ -354,6 +423,7 @@ void printHelp() {
   helpMsg += "onX        - Turn relay X ON (e.g., on1, on2, on10)\n";
   helpMsg += "offX       - Turn relay X OFF (e.g., off1, off2, off10)\n";
   helpMsg += "\n--- Stabilization Commands ---\n";
+  helpMsg += "run        - Start one measurement cycle (CH1-CH8)\n";
   helpMsg += "showset    - Show current stabilization settings\n";
   helpMsg += "settol X   - Set voltage tolerance (V, default 0.002) e.g., settol 0.01\n";
   helpMsg += "json       - Output voltage and current as JSON\n";
