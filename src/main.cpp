@@ -69,6 +69,8 @@ float currentTolerance = 0.01;
 float currentMaxRate = 0.05;
 int currentRequiredSamples = 10;
 
+// thes primes are used to define the sample offsets in milliseconds for averaging
+// in the hope that they will avoid any periodic noise that might be present in the system
 static const int SAMPLE_OFFSETS_MS[] = {53, 59, 61, 67, 71, 73, 79, 83, 89, 97};
 static const int NUM_SAMPLE_OFFSETS = 10;
 
@@ -295,22 +297,20 @@ void setup() {
 void loop() {
   pollCommands();
 
-  if (!runRequested) {
-    delay(100);
-    return;
-  }
+  // if (!runRequested) {
+  //   delay(100);
+  //   return;
+  // }
+  //cycleRunning = true;
+  //runRequested = false;
+  //logOutput("\n=== Starting measurement cycle (CH1-CH8) ===\n");
+  // for (int rn = 1; rn <= NUM_CHANNEL_RELAYS; rn++) {
+  //   measureChannel(rn);
+  //   pollCommands();
+  // }
+  //logOutput("\n=== Cycle complete, waiting for RUN ===\n");
+  //cycleRunning = false;
 
-  cycleRunning = true;
-  runRequested = false;
-  logOutput("\n=== Starting measurement cycle (CH1-CH8) ===\n");
-
-  for (int rn = 1; rn <= NUM_CHANNEL_RELAYS; rn++) {
-    measureChannel(rn);
-    pollCommands();
-  }
-
-  logOutput("\n=== Cycle complete, waiting for RUN ===\n");
-  cycleRunning = false;
   delay(100);
 }
 
@@ -356,6 +356,9 @@ void processCommand(String cmd) {
 
   if (cmd != "JSON") {
     logOutput("Command received: %s\n", cmd.c_str());
+  }
+  else {
+    Serial.println("Command received: " + cmd);
   }
 
   if (cmd == "HELP") {
@@ -409,6 +412,18 @@ void processCommand(String cmd) {
     } else {
       logOutput("Invalid relay number! Use 1-%d\n", NUM_RELAYS);
     }
+  } else if (cmd.startsWith("READ")) {
+    int channelNum = cmd.substring(4).toInt();
+    if (channelNum >= 1 && channelNum <= NUM_CHANNEL_RELAYS) {
+      if (cycleRunning) {
+        logOutput("ERR: A cycle is already running. Wait for completion.\n");
+      } else {
+        measureChannel(channelNum);
+        logOutput("END: Channel %d measured\n", channelNum);
+      }
+    } else {
+      logOutput("Invalid channel number! Use 1-%d\n", NUM_CHANNEL_RELAYS);
+    }
   } else {
     logOutput("Unknown command: %s\n", cmd.c_str());
     logOutput("Type 'help' for available commands\n");
@@ -422,8 +437,10 @@ void printHelp() {
   helpMsg += "alloff     - Turn ALL relays OFF\n";
   helpMsg += "onX        - Turn relay X ON (e.g., on1, on2, on10)\n";
   helpMsg += "offX       - Turn relay X OFF (e.g., off1, off2, off10)\n";
-  helpMsg += "\n--- Stabilization Commands ---\n";
+  helpMsg += "\n--- Measurement Commands ---\n";
+  helpMsg += "readX      - Read channel X (e.g., read1, read2, ..., read8)\n";
   helpMsg += "run        - Start one measurement cycle (CH1-CH8)\n";
+  helpMsg += "\n--- Stabilization Commands ---\n";
   helpMsg += "showset    - Show current stabilization settings\n";
   helpMsg += "settol X   - Set voltage tolerance (V, default 0.002) e.g., settol 0.01\n";
   helpMsg += "json       - Output voltage and current as JSON\n";
