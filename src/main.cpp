@@ -77,7 +77,7 @@ struct MeasurementContext {
 };
 
 MeasurementContext measCtx;
-VoltageStabilizationDetector stabilizationDetector;
+RollingLS rls;
 
 // ===== STABILIZATION SETTINGS =====
 float voltageTolerance = 0.002;
@@ -95,33 +95,25 @@ int currentChannel = 0;
 // ===== FUNCTION PROTOTYPES =====
 float readVoltage();
 float readCurrent_mA();
+bool detectVoltageStabilization(float tolerance, float voltage);
 void showStabSettings();
 void processCommand(String cmd);
 void printHelp();
 void showStatus();
-void logOutput(const char* format, ...);
+void logOutput(const char* type, const char* format, ...);
 void pollCommands();
 void relayOn(int index);
 void relayOff(int index);
+void relayDelay(int index, bool on);
+void safeRelayToggle(int index, bool on);
 void allChannelsOff();
 void allRelaysOff();
 void startMeasurement(int channelNum, bool reversed);
 bool updateMeasurement();
-String formatMeasurementJson();
+String formatJSON(const char* type, const char* msg);
 void startCycle();
 
 // ===== IMPLEMENTATION =====
-
-void logOutput(const char* format, ...) {
-    char buffer[512];
-    va_list args;
-    va_start(args, format);
-    vsnprintf(buffer, sizeof(buffer), format, args);
-    va_end(args);
-    Serial.print(buffer);
-    SerialBT.print(buffer);
-}
-
 void relayOn(int index) {
     digitalWrite(relayPins[index], LOW);
 }
@@ -130,15 +122,38 @@ void relayOff(int index) {
     digitalWrite(relayPins[index], HIGH);
 }
 
+// Relay control with delay to ensure proper switching
+void relayDelay(int index, bool on) {
+    if (on) {
+        relayOn(index);
+    } else {
+        relayOff(index);
+    }
+    delay(200);
+}
+
+void safeRelayToggle(int index, bool on) {
+    if (index == RELAY_IDX_PWR) {
+        relayDelay(index, on);
+        return;
+    }
+
+    relayDelay(RELAY_IDX_PWR, false);
+    relayDelay(index, on);
+    relayDelay(RELAY_IDX_PWR, true);
+}
+
 void allChannelsOff() {
+    relayDelay(RELAY_IDX_PWR, false);
     for (int i = 0; i < NUM_CHANNEL_RELAYS; i++) {
-        relayOff(i);
+        relayDelay(i, false);
     }
 }
 
 void allRelaysOff() {
+    relayDelay(RELAY_IDX_PWR, false);
     for (int i = 0; i < NUM_RELAYS; i++) {
-        relayOff(i);
+        relayDelay(i, false);
     }
 }
 
@@ -154,6 +169,20 @@ float readCurrent_mA() {
     return (ina228.getCurrent() / 2.0f) * 1000.0f;
 }
 
+bool detectVoltageStabilization(float tolerance, float voltage) {
+  rls_push(&rls, voltage);
+
+  if (rls.count >= N) {
+    double slope = 0.0;
+    if (rls_slope(&rls, &slope)) {
+      logOutput("DEBUG", "voltage=%.4f slope=%.6f\n", voltage, slope);
+      return fabs(slope) < tolerance;
+    }
+  }
+
+  return false;
+}
+
 // ===== NON-BLOCKING MEASUREMENT =====
 
 void startMeasurement(int channelNum, bool reversed) {
@@ -167,23 +196,23 @@ void startMeasurement(int channelNum, bool reversed) {
     measCtx.stabilized = false;
     measCtx.lastSampleTime = 0;
     measCtx.lastStabilizationCheckTime = millis();
-    stabilizationDetector.reset();
+    rls_init(&rls);
     
     // Set relays
     int chIndex = channelNum - 1;
     allChannelsOff();
-    relayOn(chIndex);
+    relayDelay(chIndex, true);
     
     if (!reversed) {      
-        relayOff(RELAY_IDX_CNG);
-        relayOn(RELAY_IDX_PWR);
-        logOutput("Starting FORWARD measurement CH%d\n", channelNum);
+        relayDelay(RELAY_IDX_PWR, false);
+        relayDelay(RELAY_IDX_CNG, false);
+        relayDelay(RELAY_IDX_PWR, true);
+        logOutput("LOG", "Starting FORWARD measurement CH%d\n", channelNum);
     } else {
-        relayOff(RELAY_IDX_PWR);
-        relayOn(RELAY_IDX_CNG);
-        delay(50); // Let relay settle
-        relayOn(RELAY_IDX_PWR);
-        logOutput("Starting REVERSE measurement CH%d\n", channelNum);
+        relayDelay(RELAY_IDX_PWR, false);
+        relayDelay(RELAY_IDX_CNG, true);
+        relayDelay(RELAY_IDX_PWR, true);
+        logOutput("LOG", "Starting REVERSE measurement CH%d\n", channelNum);
     }
 }
 
@@ -199,18 +228,18 @@ bool updateMeasurement() {
         
         // Check stabilization only every 1 second
         if (millis() - measCtx.lastStabilizationCheckTime >= STABILIZATION_CHECK_INTERVAL_MS) {
-            measCtx.stabilized = stabilizationDetector.addReading(voltage);
+            logOutput("LOG", "CH%d %s checking stabilization at %.4f V, %.3f mA\n", 
+                     measCtx.channel, 
+                     measCtx.reversed ? "REVERSE" : "FORWARD",
+                     voltage, current);
+            measCtx.stabilized = detectVoltageStabilization(voltageTolerance, voltage);
             measCtx.lastStabilizationCheckTime = millis();
         }
         
-        // Send JSON update (only when not in a READ command sequence)
-        // The Android app polls for JSON, we just store the values
-        // and send JSON on request via the JSON command
-        
         if (measCtx.stabilized) {
-            logOutput("CH%d %s stabilized at %.4f V, %.3f mA\n", 
+            logOutput("LOG", "CH%d %s stabilized at %.4f V, %.3f mA\n", 
                      measCtx.channel, 
-                     measCtx.reversed ? "REVERSED" : "FORWARD",
+                     measCtx.reversed ? "REVERSE" : "FORWARD",
                      voltage, current);
             measCtx.phase = AVERAGING;
             measCtx.sampleCount = 0;
@@ -238,9 +267,9 @@ bool updateMeasurement() {
             measCtx.averageValid = true;
             measCtx.instantCurrent_mA = measCtx.sumCurrent / NUM_SAMPLE_OFFSETS;
             
-            logOutput("CH%d %s average: %.4f V, %.3f mA\n",
+            logOutput("LOG", "CH%d %s average: %.4f V, %.3f mA\n",
                      measCtx.channel,
-                     measCtx.reversed ? "REVERSED" : "FORWARD",
+                     measCtx.reversed ? "REVERSE" : "FORWARD",
                      measCtx.averageVoltage,
                      measCtx.instantCurrent_mA);
             
@@ -259,9 +288,9 @@ bool isMeasurementComplete() {
 void finishMeasurement() {
     // Turn off relays
     int chIndex = measCtx.channel - 1;
-    relayOff(RELAY_IDX_PWR);
-    relayOff(RELAY_IDX_CNG);
-    relayOff(chIndex);
+    relayDelay(RELAY_IDX_PWR, false);
+    relayDelay(RELAY_IDX_CNG, false);
+    relayDelay(chIndex, false);
     
     if (!measCtx.reversed) {
         measCtx.forwardDone = true;
@@ -271,7 +300,7 @@ void finishMeasurement() {
     
     // Send END message
     if (measCtx.forwardDone && measCtx.reverseDone) {
-        logOutput("END: CH%d complete\n", measCtx.channel);
+        logOutput("END", "CH%d complete\n", measCtx.channel);
         measCtx.forwardDone = false;
         measCtx.reverseDone = false;
         measCtx.phase = IDLE;
@@ -281,15 +310,39 @@ void finishMeasurement() {
     }
 }
 
-// ===== JSON FORMATTING =====
+// ===== LOGGING =====
+void logOutput(const char* type, const char* format, ...) {
+    char buffer[512];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(buffer, sizeof(buffer), format, args);
+    va_end(args);
+    
+    // Remove trailing newline if present
+    String msg = String(buffer);
+    msg.trim();
+    
+    Serial.println(type + String(": ") + msg);
+    // Format as JSON for bluetooth
+    String json = formatJSON(type, msg.c_str());    
+    SerialBT.println(json);
+     Serial.println(json);
+}
 
-String formatMeasurementJson() {
-    char buffer[192];
+// ===== JSON FORMATTING =====
+String formatJSON(const char* type, const char* msg) {
+    char buffer[512];
     const char* direction = measCtx.reversed ? "REVERSED" : "FORWARD";
+    
+    // Escape double quotes in msg
+    String escapedMsg = String(msg);
+    escapedMsg.replace("\"", "\\\"");
     
     if (measCtx.averageValid) {
         snprintf(buffer, sizeof(buffer),
-                "{\"channel\":%d,\"voltage\":%.4f,\"current_ma\":%.4f,\"direction\":\"%s\",\"stabilized\":%s,\"average_voltage\":%.4f}",
+                "{\"type\":\"%s\",\"msg\":\"%s\",\"channel\":%d,\"voltage\":%.4f,\"current_ma\":%.4f,\"direction\":\"%s\",\"stabilized\":%s,\"average_voltage\":%.4f}",
+                type,
+                escapedMsg.c_str(),
                 measCtx.channel,
                 measCtx.instantVoltage,
                 measCtx.instantCurrent_mA,
@@ -298,7 +351,9 @@ String formatMeasurementJson() {
                 measCtx.averageVoltage);
     } else {
         snprintf(buffer, sizeof(buffer),
-                "{\"channel\":%d,\"voltage\":%.4f,\"current_ma\":%.4f,\"direction\":\"%s\",\"stabilized\":%s,\"average_voltage\":0.0}",
+                "{\"type\":\"%s\",\"msg\":\"%s\",\"channel\":%d,\"voltage\":%.4f,\"current_ma\":%.4f,\"direction\":\"%s\",\"stabilized\":%s,\"average_voltage\":0.0}",
+                type,
+                escapedMsg.c_str(),
                 measCtx.channel,
                 measCtx.instantVoltage,
                 measCtx.instantCurrent_mA,
@@ -316,7 +371,7 @@ void processCommand(String cmd) {
     
     // Log all commands except JSON to reduce noise
     if (cmd != "JSON") {
-        logOutput("Command received: %s\n", cmd.c_str());
+        logOutput("LOG", "Command received: %s", cmd.c_str());
     }
     
     if (cmd == "HELP") {
@@ -327,30 +382,31 @@ void processCommand(String cmd) {
     } 
     else if (cmd == "ALLOFF") {
         allRelaysOff();
-        logOutput("All relays turned OFF\n");
+        logOutput("LOG", "All relays turned OFF");
         showStatus();
     } 
     else if (cmd == "SHOWSET") {
         showStabSettings();
     } 
     else if (cmd == "JSON") {
-        // Send JSON immediately - this is the key fix!
-        String json = formatMeasurementJson();
-        logOutput("%s\n", json.c_str());
+        // Send JSON
+        String json = formatJSON("DATA", "Measured data");
+        Serial.println(json);
+        SerialBT.println(json);
     } 
     else if (cmd == "RUN") {
         if (cycleRunning) {
-            logOutput("A cycle is already running. Wait for completion.\n");
+            logOutput("ERR", "A cycle is already running. Wait for completion.");
         } else {
             runRequested = true;
-            logOutput("Run command accepted. Starting cycle shortly...\n");
+            logOutput("LOG", "Run command accepted. Starting cycle shortly...");
         }
     } 
     else if (cmd.startsWith("READ")) {
         int channelNum = cmd.substring(4).toInt();
         if (channelNum >= 1 && channelNum <= NUM_CHANNEL_RELAYS) {
             if (cycleRunning || measCtx.phase != IDLE) {
-                logOutput("ERR: Measurement in progress\n");
+                logOutput("ERR", "Measurement in progress");
             } else {
                 // Start the measurement, it will run in the main loop
                 currentChannel = channelNum;
@@ -358,42 +414,46 @@ void processCommand(String cmd) {
                 // The END message will be sent when both forward and reverse are done
             }
         } else {
-            logOutput("Invalid channel number! Use 1-%d\n", NUM_CHANNEL_RELAYS);
+            logOutput("ERR", "Invalid channel number! Use 1-%d", NUM_CHANNEL_RELAYS);
         }
-    } 
-    else if (cmd.startsWith("SETTOL")) {
-        float value = cmd.substring(6).toFloat();
-        if (value > 0.0) {
-            voltageTolerance = value;
-            stabilizationDetector.configure(voltageTolerance, 0.01f, 10);
-            logOutput("Voltage tolerance set to %.4f V\n", voltageTolerance);
-        } else {
-            logOutput("Invalid tolerance value\n");
+    }
+    else if (cmd.startsWith("SETTOL"))
+    {
+        String value = cmd.substring(6);
+        value.trim();
+        if (value.length() > 0)        {
+            float newTol = value.toFloat();
+            if (newTol > 0.0) {
+                voltageTolerance = newTol;
+                logOutput("LOG", "Voltage tolerance set to %.4f V", voltageTolerance);
+            }  else    {
+                logOutput("ERR", "Invalid tolerance value");
+            }
         }
-    } 
+    }
     else if (cmd.startsWith("ON")) {
         int relayNum = cmd.substring(2).toInt();
         if (relayNum >= 1 && relayNum <= NUM_RELAYS) {
-            relayOn(relayNum - 1);
-            logOutput("Relay %s ON\n", relayNames[relayNum - 1]);
+            safeRelayToggle(relayNum - 1, true);
+            logOutput("LOG", "Relay %s ON", relayNames[relayNum - 1]);
             showStatus();
         } else {
-            logOutput("Invalid relay number! Use 1-%d\n", NUM_RELAYS);
+            logOutput("ERR", "Invalid relay number! Use 1-%d", NUM_RELAYS);
         }
     } 
     else if (cmd.startsWith("OFF")) {
         int relayNum = cmd.substring(3).toInt();
         if (relayNum >= 1 && relayNum <= NUM_RELAYS) {
-            relayOff(relayNum - 1);
-            logOutput("Relay %s OFF\n", relayNames[relayNum - 1]);
+            safeRelayToggle(relayNum - 1, false);
+            logOutput("LOG", "Relay %s OFF", relayNames[relayNum - 1]);
             showStatus();
         } else {
-            logOutput("Invalid relay number! Use 1-%d\n", NUM_RELAYS);
+            logOutput("ERR", "Invalid relay number! Use 1-%d", NUM_RELAYS);
         }
     } 
     else {
-        logOutput("Unknown command: %s\n", cmd.c_str());
-        logOutput("Type 'help' for available commands\n");
+        logOutput("ERR", "Unknown command: %s", cmd.c_str());
+        logOutput("LOG", "Type 'help' for available commands");
     }
 }
 
@@ -422,48 +482,47 @@ void pollCommands() {
 }
 
 void printHelp() {
-    String helpMsg = "\n=== Available Commands ===\n";
-    helpMsg += "help       - Show this menu\n";
-    helpMsg += "status     - Show all relay states\n";
-    helpMsg += "alloff     - Turn ALL relays OFF\n";
-    helpMsg += "onX        - Turn relay X ON (e.g., on1)\n";
-    helpMsg += "offX       - Turn relay X OFF (e.g., off1)\n";
-    helpMsg += "readX      - Read channel X (1-8)\n";
-    helpMsg += "run        - Start one measurement cycle (CH1-CH8)\n";
-    helpMsg += "showset    - Show stabilization settings\n";
-    helpMsg += "settol X   - Set voltage tolerance (V, default 0.002)\n";
-    helpMsg += "json       - Output current reading as JSON\n";
-    helpMsg += "===========================\n";
-    logOutput("%s", helpMsg.c_str());
+    logOutput("LOG", "=== Available Commands ===");
+    logOutput("LOG", "help       - Show this menu");
+    logOutput("LOG", "status     - Show all relay states");
+    logOutput("LOG", "alloff     - Turn ALL relays OFF");
+    logOutput("LOG", "onX        - Turn relay X ON (e.g., on1)");
+    logOutput("LOG", "offX       - Turn relay X OFF (e.g., off1)");
+    logOutput("LOG", "readX      - Read channel X (1-8)");
+    logOutput("LOG", "run        - Start one measurement cycle (CH1-CH8)");
+    logOutput("LOG", "showset    - Show stabilization settings");
+    logOutput("LOG", "settol X   - Set voltage tolerance (V, default 0.002)");
+    logOutput("LOG", "json       - Output current reading as JSON");
+    logOutput("LOG", "===========================");
 }
 
 void showStatus() {
-    logOutput("\n=== Relay Status ===\n");
+    logOutput("LOG", "=== Relay Status ===");
     for (int i = 0; i < NUM_RELAYS; i++) {
         int state = digitalRead(relayPins[i]);
-        logOutput("%s: %s (pin %d)\n", 
+        logOutput("LOG", "%s: %s (pin %d)", 
                  relayNames[i], 
                  state == LOW ? "ON" : "OFF",
                  relayPins[i]);
     }
-    logOutput("Current reading: %s\n", formatMeasurementJson().c_str());
-    logOutput("===================\n");
+    logOutput("LOG", "Current reading: %s", formatJSON("DATA", "Status reading").c_str());
+    logOutput("LOG", "===================");
 }
 
 void showStabSettings() {
-    logOutput("\n=== Stabilization Settings ===\n");
-    logOutput("Voltage Window Tolerance: %.4f V\n", voltageTolerance);
-    logOutput("Required Stable Samples: 10 (at 1s intervals = 10s minimum)\n");
-    logOutput("Max Rate of Change: 0.01 V/s\n");
-    logOutput("Averaging Samples: %d at offsets 53-97ms\n", NUM_SAMPLE_OFFSETS);
-    logOutput("==============================\n");
+    logOutput("LOG", "=== Stabilization Settings ===");
+    logOutput("LOG", "Voltage Window Tolerance: %.4f V", voltageTolerance);
+    logOutput("LOG", "Required Stable Samples: 10 (at 1s intervals = 10s minimum)");
+    logOutput("LOG", "Max Rate of Change: 0.01 V/s");
+    logOutput("LOG", "Averaging Samples: %d at offsets 53-97ms", NUM_SAMPLE_OFFSETS);
+    logOutput("LOG", "==============================");
 }
 
 void startCycle() {
     if (cycleRunning) return;
     cycleRunning = true;
     currentChannel = 1;
-    logOutput("=== Starting measurement cycle ===\n");
+    logOutput("LOG", "=== Starting measurement cycle ===");
     startMeasurement(currentChannel, false);
 }
 
@@ -472,39 +531,39 @@ void startCycle() {
 void setup() {
     Serial.begin(115200);
     delay(1000);
-    logOutput("\nESP32 Starting...\n");
+    logOutput("LOG", "ESP32 Starting...");
     
     SerialBT.begin(btDeviceName);
-    logOutput("Bluetooth device '%s' ready\n", btDeviceName);
+    logOutput("LOG", "Bluetooth device '%s' ready", btDeviceName);
     
     for (int i = 0; i < NUM_RELAYS; i++) {
         pinMode(relayPins[i], OUTPUT);
         digitalWrite(relayPins[i], HIGH);
     }
     
-    // Configure stabilization detector: tolerance, max rate of change, required stable samples
-    stabilizationDetector.configure(voltageTolerance, 0.01f, 10);
+    // Configure rolling least squares for stabilization detection
+    rls_init(&rls);
     
     Wire.begin(INA228_SDA, INA228_SCL);
     
     ads.setGain(GAIN_FOUR);
     if (!ads.begin(0x48)) {
-        logOutput("[ERROR] ADS1115 not found\n");
+        logOutput("ERR", "ADS1115 not found");
     } else {
-        logOutput("[OK] ADS1115 connected\n");
+        logOutput("LOG", "ADS1115 connected");
     }
     
     if (!ina228.begin()) {
-        logOutput("[ERROR] INA228 not found\n");
+        logOutput("ERR", "INA228 not found");
     } else {
         ina228.setMaxCurrentShunt(MAX_CURRENT_A, SHUNT_RESISTOR_OHMS);
         ina228.setADCRange(false);
         ina228.setAverage(INA228_16_SAMPLES);
         ina228Ready = true;
-        logOutput("[OK] INA228 connected\n");
+        logOutput("LOG", "INA228 connected");
     }
     
-    logOutput("\n=== System Ready ===\n");
+    logOutput("LOG", "=== System Ready ===");
     printHelp();
 }
 
@@ -527,19 +586,7 @@ void loop() {
     if (runRequested && measCtx.phase == IDLE && !cycleRunning) {
         startCycle();
         runRequested = false;
-    }
-    
-    // Check if cycle is complete
-    if (cycleRunning && measCtx.phase == IDLE) {
-        if (currentChannel < NUM_CHANNEL_RELAYS) {
-            currentChannel++;
-            startMeasurement(currentChannel, false);
-        } else {
-            cycleRunning = false;
-            currentChannel = 0;
-            logOutput("=== Cycle complete ===\n");
-        }
-    }
+    }    
     
     delay(50); // Small delay, but commands are still processed
 }
