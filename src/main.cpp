@@ -104,9 +104,6 @@ void logOutput(const char* type, const char* format, ...);
 void pollCommands();
 void relayOn(int index);
 void relayOff(int index);
-void relayDelay(int index, bool on);
-void safeRelayToggle(int index, bool on);
-void allChannelsOff();
 void allRelaysOff();
 void startMeasurement(int channelNum, bool reversed);
 bool updateMeasurement();
@@ -115,45 +112,42 @@ void startCycle();
 
 // ===== IMPLEMENTATION =====
 void relayOn(int index) {
-    digitalWrite(relayPins[index], LOW);
-}
-
-void relayOff(int index) {
-    digitalWrite(relayPins[index], HIGH);
-}
-
-// Relay control with delay to ensure proper switching
-void relayDelay(int index, bool on) {
-    if (on) {
-        relayOn(index);
-    } else {
-        relayOff(index);
+    // Always power off before any other relay operation
+    if (index != RELAY_IDX_PWR) {
+        digitalWrite(relayPins[RELAY_IDX_PWR], LOW);
+        delay(200); // Allow power relay to settle
     }
+
+    if (index == RELAY_IDX_PWR || index == RELAY_IDX_CNG) {
+        digitalWrite(relayPins[index], HIGH);
+    } else {
+        digitalWrite(relayPins[index], LOW);//channels are off=HIGH
+    }
+
     delay(200);
 }
 
-void safeRelayToggle(int index, bool on) {
-    if (index == RELAY_IDX_PWR) {
-        relayDelay(index, on);
-        return;
+void relayOff(int index) {
+    // Always power off before any other relay operation
+    if (index != RELAY_IDX_PWR) {
+        digitalWrite(relayPins[RELAY_IDX_PWR], LOW);//channels are off=HIGH
+        delay(200); // Allow power relay to settle
     }
 
-    relayDelay(RELAY_IDX_PWR, false);
-    relayDelay(index, on);
-    relayDelay(RELAY_IDX_PWR, true);
-}
-
-void allChannelsOff() {
-    relayDelay(RELAY_IDX_PWR, false);
-    for (int i = 0; i < NUM_CHANNEL_RELAYS; i++) {
-        relayDelay(i, false);
+    if (index == RELAY_IDX_PWR || index == RELAY_IDX_CNG) {
+        digitalWrite(relayPins[index], LOW);
+    } else {
+        digitalWrite(relayPins[index], HIGH); //channels are off=HIGH
     }
+
+    delay(200);
 }
 
 void allRelaysOff() {
-    relayDelay(RELAY_IDX_PWR, false);
-    for (int i = 0; i < NUM_RELAYS; i++) {
-        relayDelay(i, false);
+    digitalWrite(relayPins[RELAY_IDX_PWR], LOW);
+    digitalWrite(relayPins[RELAY_IDX_CNG], LOW);
+    for (int i = 0; i < NUM_CHANNEL_RELAYS; i++) {
+        digitalWrite(relayPins[i], HIGH);//channels are off=HIGH
     }
 }
 
@@ -200,18 +194,17 @@ void startMeasurement(int channelNum, bool reversed) {
     
     // Set relays
     int chIndex = channelNum - 1;
-    allChannelsOff();
-    relayDelay(chIndex, true);
+    allRelaysOff();
+    relayOn(chIndex);
     
     if (!reversed) {      
-        relayDelay(RELAY_IDX_PWR, false);
-        relayDelay(RELAY_IDX_CNG, false);
-        relayDelay(RELAY_IDX_PWR, true);
+        relayOff(RELAY_IDX_CNG);
+        relayOn(RELAY_IDX_PWR);
         logOutput("LOG", "Starting FORWARD measurement CH%d\n", channelNum);
-    } else {
-        relayDelay(RELAY_IDX_PWR, false);
-        relayDelay(RELAY_IDX_CNG, true);
-        relayDelay(RELAY_IDX_PWR, true);
+    } else {;
+        relayOn(RELAY_IDX_CNG);
+        delay(50); // Let relay settle
+        relayOn(RELAY_IDX_PWR);
         logOutput("LOG", "Starting REVERSE measurement CH%d\n", channelNum);
     }
 }
@@ -288,9 +281,9 @@ bool isMeasurementComplete() {
 void finishMeasurement() {
     // Turn off relays
     int chIndex = measCtx.channel - 1;
-    relayDelay(RELAY_IDX_PWR, false);
-    relayDelay(RELAY_IDX_CNG, false);
-    relayDelay(chIndex, false);
+    relayOff(RELAY_IDX_PWR);
+    relayOff(RELAY_IDX_CNG);
+    relayOff(chIndex);
     
     if (!measCtx.reversed) {
         measCtx.forwardDone = true;
@@ -326,7 +319,7 @@ void logOutput(const char* type, const char* format, ...) {
     // Format as JSON for bluetooth
     String json = formatJSON(type, msg.c_str());    
     SerialBT.println(json);
-     Serial.println(json);
+    //Serial.println(json);
 }
 
 // ===== JSON FORMATTING =====
@@ -394,14 +387,6 @@ void processCommand(String cmd) {
         Serial.println(json);
         SerialBT.println(json);
     } 
-    else if (cmd == "RUN") {
-        if (cycleRunning) {
-            logOutput("ERR", "A cycle is already running. Wait for completion.");
-        } else {
-            runRequested = true;
-            logOutput("LOG", "Run command accepted. Starting cycle shortly...");
-        }
-    } 
     else if (cmd.startsWith("READ")) {
         int channelNum = cmd.substring(4).toInt();
         if (channelNum >= 1 && channelNum <= NUM_CHANNEL_RELAYS) {
@@ -434,7 +419,7 @@ void processCommand(String cmd) {
     else if (cmd.startsWith("ON")) {
         int relayNum = cmd.substring(2).toInt();
         if (relayNum >= 1 && relayNum <= NUM_RELAYS) {
-            safeRelayToggle(relayNum - 1, true);
+            relayOn(relayNum - 1);
             logOutput("LOG", "Relay %s ON", relayNames[relayNum - 1]);
             showStatus();
         } else {
@@ -444,7 +429,6 @@ void processCommand(String cmd) {
     else if (cmd.startsWith("OFF")) {
         int relayNum = cmd.substring(3).toInt();
         if (relayNum >= 1 && relayNum <= NUM_RELAYS) {
-            safeRelayToggle(relayNum - 1, false);
             logOutput("LOG", "Relay %s OFF", relayNames[relayNum - 1]);
             showStatus();
         } else {
@@ -489,7 +473,6 @@ void printHelp() {
     logOutput("LOG", "onX        - Turn relay X ON (e.g., on1)");
     logOutput("LOG", "offX       - Turn relay X OFF (e.g., off1)");
     logOutput("LOG", "readX      - Read channel X (1-8)");
-    logOutput("LOG", "run        - Start one measurement cycle (CH1-CH8)");
     logOutput("LOG", "showset    - Show stabilization settings");
     logOutput("LOG", "settol X   - Set voltage tolerance (V, default 0.002)");
     logOutput("LOG", "json       - Output current reading as JSON");
@@ -538,7 +521,11 @@ void setup() {
     
     for (int i = 0; i < NUM_RELAYS; i++) {
         pinMode(relayPins[i], OUTPUT);
-        digitalWrite(relayPins[i], HIGH);
+        if (i == RELAY_IDX_PWR || i == RELAY_IDX_CNG) {
+            digitalWrite(relayPins[i], LOW); // Power and CNG relays are active HIGH
+        } else {
+            digitalWrite(relayPins[i], HIGH);
+        }
     }
     
     // Configure rolling least squares for stabilization detection
@@ -581,12 +568,6 @@ void loop() {
             }
         }
     }
-    
-    // Handle RUN command
-    if (runRequested && measCtx.phase == IDLE && !cycleRunning) {
-        startCycle();
-        runRequested = false;
-    }    
-    
+        
     delay(50); // Small delay, but commands are still processed
 }
