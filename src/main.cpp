@@ -152,7 +152,10 @@ void allRelaysOff() {
 }
 
 float readVoltage() {
-    int16_t adcValue = ads.readADC_SingleEnded(0);
+    // Read differential voltage between AIN0 (M electrode) and AIN1 (N electrode)
+    int16_t adcValue = ads.readADC_Differential_0_1();    
+    // The raw value is signed: positive when AIN0 > AIN1
+    // Convert to volts (using your gain setting)
     return ads.computeVolts(adcValue);
 }
 
@@ -429,6 +432,7 @@ void processCommand(String cmd) {
     else if (cmd.startsWith("OFF")) {
         int relayNum = cmd.substring(3).toInt();
         if (relayNum >= 1 && relayNum <= NUM_RELAYS) {
+            relayOff(relayNum - 1);
             logOutput("LOG", "Relay %s OFF", relayNames[relayNum - 1]);
             showStatus();
         } else {
@@ -533,11 +537,14 @@ void setup() {
     
     Wire.begin(INA228_SDA, INA228_SCL);
     
-    ads.setGain(GAIN_FOUR);
+        // Use maximum gain for microvolt resolution
+    ads.setGain(GAIN_EIGHT);  
+    // GAIN_SIXTEEN for ±0.256V range, 7.8125 µV resolution
+    // GAIN_EIGHT for ±0.512V range, 15.625 µV resolution    
     if (!ads.begin(0x48)) {
         logOutput("ERR", "ADS1115 not found");
     } else {
-        logOutput("LOG", "ADS1115 connected");
+        logOutput("LOG", "ADS1115 connected, gain set to ±0.256V");
     }
     
     if (!ina228.begin()) {
