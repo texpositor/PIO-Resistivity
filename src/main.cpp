@@ -11,6 +11,10 @@
 #include "slope.h"
 #include "VoltageStabilizationDetector.h"
 
+#include "esp_pm.h"
+#include "esp_wifi.h"
+#include <esp_bt.h>
+
 // ===== BLUETOOTH SETUP =====
 BluetoothSerial SerialBT;
 const char* btDeviceName = "ESP32_Relay_Controller";
@@ -520,7 +524,15 @@ void setup() {
     delay(1000);
     logOutput("LOG", "ESP32 Starting...");
     
-    SerialBT.begin(btDeviceName);
+esp_pm_configure(&pm_config);
+   esp_bt_controller_config_t bt_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
+esp_bt_controller_init(&bt_cfg);
+esp_bt_controller_enable(ESP_BT_MODE_BTDM);
+
+// Disable WiFi if not needed (to save power and reduce interference)
+esp_wifi_stop();
+esp_wifi_deinit();
+
     logOutput("LOG", "Bluetooth device '%s' ready", btDeviceName);
     
     for (int i = 0; i < NUM_RELAYS; i++) {
@@ -536,6 +548,7 @@ void setup() {
     rls_init(&rls);
     
     Wire.begin(INA228_SDA, INA228_SCL);
+    Wire.setClock(100000);
     
         // Use maximum gain for microvolt resolution
     ads.setGain(GAIN_EIGHT);  
