@@ -17,7 +17,7 @@
 
 // ===== BLUETOOTH SETUP =====
 BluetoothSerial SerialBT;
-const char* btDeviceName = "ESP32_Relay_Controller";
+const char* btDeviceName = "GeoRes";
 
 // ===== ADS1115 (External ADC) =====
 Adafruit_ADS1115 ads;
@@ -26,14 +26,15 @@ Adafruit_ADS1115 ads;
 #define INA228_SDA 21
 #define INA228_SCL 22
 
-#define RELAY_CH1  25
-#define RELAY_CH2  26
-#define RELAY_CH3  27
-#define RELAY_CH4  14
-#define RELAY_CH5  12
-#define RELAY_CH6  13
+// CH1-CH6 sit in header order D32..D14; GPIO12 (flash-voltage strap) and 13 are left free.
+#define RELAY_CH1  32
+#define RELAY_CH2  33
+#define RELAY_CH3  25
+#define RELAY_CH4  26
+#define RELAY_CH5  27
+#define RELAY_CH6  14
 #define RELAY_CH7  15
-#define RELAY_CH8  2
+#define RELAY_CH8  2   // strapping pin: must be low/floating for upload mode
 
 #define RELAY_PWR    4
 #define RELAY_CNG    5
@@ -113,6 +114,7 @@ void startMeasurement(int channelNum, bool reversed);
 bool updateMeasurement();
 String formatJSON(const char* type, const char* msg);
 void startCycle();
+void sendDataMessage();
 
 // ===== IMPLEMENTATION =====
 void relayOn(int index) {
@@ -135,7 +137,7 @@ void relayOff(int index) {
     // Always power off before any other relay operation
     if (index != RELAY_IDX_PWR) {
         digitalWrite(relayPins[RELAY_IDX_PWR], LOW);//channels are off=HIGH
-        delay(200); // Allow power relay to settle
+        delay(500); 
     }
 
     if (index == RELAY_IDX_PWR || index == RELAY_IDX_CNG) {
@@ -160,7 +162,9 @@ float readVoltage() {
     int16_t adcValue = ads.readADC_Differential_0_1();    
     // The raw value is signed: positive when AIN0 > AIN1
     // Convert to volts (using your gain setting)
-    return ads.computeVolts(adcValue);
+    float voltage = ads.computeVolts(adcValue);
+    //Serial.printf("Diff:%d \t Voltage: %.4f V\n", adcValue, voltage);
+    return voltage;
 }
 
 float readCurrent_mA() {
@@ -273,6 +277,9 @@ bool updateMeasurement() {
                      measCtx.averageVoltage,
                      measCtx.instantCurrent_mA);
             
+            // Send DATA message when averaging is complete
+            sendDataMessage();
+            
             measCtx.phase = COMPLETE;
         }
         return true;
@@ -289,6 +296,7 @@ void finishMeasurement() {
     // Turn off relays
     int chIndex = measCtx.channel - 1;
     relayOff(RELAY_IDX_PWR);
+    delay(200); // Allow power relay to settle
     relayOff(RELAY_IDX_CNG);
     relayOff(chIndex);
     
@@ -362,6 +370,24 @@ String formatJSON(const char* type, const char* msg) {
     }
     return String(buffer);
 }
+
+void sendDataMessage() {
+    char buffer[512];
+    const char* direction = measCtx.reversed ? "REVERSED" : "FORWARD";
+    
+    snprintf(buffer, sizeof(buffer),
+            "{\"type\":\"DATA\",\"msg\":\"Averaging complete\",\"channel\":%d,\"voltage\":%.4f,\"current_ma\":%.4f,\"direction\":\"%s\",\"stabilized\":%s,\"average_voltage\":%.4f}",
+            measCtx.channel,
+            measCtx.instantVoltage,
+            measCtx.instantCurrent_mA,
+            direction,
+            measCtx.stabilized ? "true" : "false",
+            measCtx.averageVoltage);
+    
+    SerialBT.println(buffer);
+    Serial.println(buffer);
+}
+
 
 // ===== COMMAND HANDLING =====
 
@@ -524,14 +550,12 @@ void setup() {
     delay(1000);
     logOutput("LOG", "ESP32 Starting...");
     
-esp_pm_configure(&pm_config);
-   esp_bt_controller_config_t bt_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
-esp_bt_controller_init(&bt_cfg);
-esp_bt_controller_enable(ESP_BT_MODE_BTDM);
 
-// Disable WiFi if not needed (to save power and reduce interference)
-esp_wifi_stop();
-esp_wifi_deinit();
+    // WiFi is never started (no WiFi.begin/WiFi.mode), so it is already off.
+    // Calling esp_wifi_stop()/esp_wifi_deinit() on an uninitialised stack can hang.
+
+    logOutput("LOG", "Starting Bluetooth...");
+    SerialBT.begin(btDeviceName);
 
     logOutput("LOG", "Bluetooth device '%s' ready", btDeviceName);
     

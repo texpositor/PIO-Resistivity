@@ -1,14 +1,27 @@
-#include <Arduino.h>
 #include <Wire.h>
+#include <SPI.h>
+//#include <BluetoothSerial.h>
+//#include <INA228.h>
+#include <stdarg.h>
 #include <Adafruit_ADS1X15.h>
 #include "slope.h"
+//#include "VoltageStabilizationDetector.h"
+
+//#include "esp_pm.h"
+//#include "esp_wifi.h"
+//#include <esp_bt.h>
 
 Adafruit_ADS1115 ads;
 RollingLS rls;
 
 float readVoltage() {
-  int16_t adcValue = ads.readADC_SingleEnded(0);
-  return ads.computeVolts(adcValue);
+  //int16_t adcValue = ads.readADC_SingleEnded(0);
+  //return ads.computeVolts(adcValue);
+
+  int16_t diff = ads.readADC_Differential_0_1(); // Measure difference between A0 and A1
+  float voltage = diff * 0.1875 / 1000.0; // Convert to voltage
+  Serial.printf("Diff:%d \t Voltage: %.4f V\n", diff, voltage);
+  return ads.computeVolts(diff);
 }
 
 bool detectVoltageStabilization(float tolerance) {
@@ -49,7 +62,7 @@ void loop() {
 
   //tolerance is the maximum allowed slope for stabilization detection
   if (detectVoltageStabilization(0.001f)) {
-    Serial.printf("Voltage stabilized at %.4f V\n", voltage);
+    Serial.printf("Voltage  %.4f V\n", voltage);
   }
 
   delay(1000);
