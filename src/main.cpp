@@ -157,11 +157,21 @@ void allRelaysOff() {
     }
 }
 
+// Returns NAN if the ADS1115 stops responding on I2C.
+// (The library's readADC_Differential_0_1() waits forever in that case.)
 float readVoltage() {
     // Read differential voltage between AIN0 (M electrode) and AIN1 (N electrode)
-    int16_t adcValue = ads.readADC_Differential_0_1();    
+    ads.startADCReading(ADS1X15_REG_CONFIG_MUX_DIFF_0_1, /*continuous=*/false);
+    uint32_t t0 = millis();
+    while (!ads.conversionComplete()) {
+        if (millis() - t0 > 100) {
+            return NAN;
+        }
+        delay(1);
+    }
     // The raw value is signed: positive when AIN0 > AIN1
     // Convert to volts (using your gain setting)
+    int16_t adcValue = ads.getLastConversionResults();
     float voltage = ads.computeVolts(adcValue);
     //Serial.printf("Diff:%d \t Voltage: %.4f V\n", adcValue, voltage);
     return voltage;
@@ -220,12 +230,23 @@ void startMeasurement(int channelNum, bool reversed) {
     }
 }
 
+// ADS1115 stopped responding: kill HV/relays and abort rather than hang.
+static bool abortMeasurementI2C() {
+    allRelaysOff();
+    measCtx.phase = IDLE;
+    cycleRunning = false;
+    logOutput("ERR", "ADS1115 not responding on I2C - measurement CH%d aborted, relays off",
+              measCtx.channel);
+    return false;
+}
+
 bool updateMeasurement() {
     if (measCtx.phase == IDLE) return false;
     
     if (measCtx.phase == WAITING_STABILIZATION) {
         // Read current values
         float voltage = readVoltage();
+        if (isnan(voltage)) return abortMeasurementI2C();
         float current = readCurrent_mA();
         measCtx.instantVoltage = voltage;
         measCtx.instantCurrent_mA = current;
@@ -261,7 +282,9 @@ bool updateMeasurement() {
                 (unsigned long)SAMPLE_OFFSETS_MS[measCtx.sampleCount] * 1000UL;
             
             if (micros() >= targetUs) {
-                measCtx.sumVoltage += readVoltage();
+                float v = readVoltage();
+                if (isnan(v)) return abortMeasurementI2C();
+                measCtx.sumVoltage += v;
                 measCtx.sumCurrent += readCurrent_mA();
                 measCtx.sampleCount++;
             }
@@ -575,13 +598,13 @@ void setup() {
     Wire.setClock(100000);
     
         // Use maximum gain for microvolt resolution
-    ads.setGain(GAIN_EIGHT);  
+    ads.setGain(GAIN_FOUR);  
     // GAIN_SIXTEEN for ±0.256V range, 7.8125 µV resolution
     // GAIN_EIGHT for ±0.512V range, 15.625 µV resolution    
     if (!ads.begin(0x48)) {
         logOutput("ERR", "ADS1115 not found");
     } else {
-        logOutput("LOG", "ADS1115 connected, gain set to ±0.256V");
+        logOutput("LOG", "ADS1115 connected, gain set to ±1.024V");
     }
     
     if (!ina228.begin()) {
